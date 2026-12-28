@@ -35,9 +35,11 @@ report a **GroupKFold-by-station** sensitivity check. Spatial conclusions are pr
 """
 
 # %% [1] Library install (Colab)
-!pip -q install geopandas
-!pip -q install matplotlib
-!pip install scikit-learn
+# Colab 셀 매직(!pip)은 일반 .py에서 SyntaxError를 내므로 주석 처리.
+# 로컬 실행: pip install -r requirements.txt
+# !pip -q install geopandas
+# !pip -q install matplotlib
+# !pip install scikit-learn
 
 # %% [2] Imports & global config
 import os, zipfile, shutil, warnings, json
@@ -69,6 +71,11 @@ print("XGBoost available:", XGBOOST_AVAILABLE)
 
 RANDOM_STATE = 42
 
+try:            # Jupyter/Colab 밖(일반 python 실행)에서는 display가 없으므로 print로 대체
+    display
+except NameError:
+    display = print
+
 # --- Coordinate reference systems --------------------------------------------
 # Verified from the data:
 #   * EPA lat/lon  -> EPSG:4326 (geographic, degrees)
@@ -94,8 +101,11 @@ print("Output dir:", OUTPUT_DIR.resolve(), "| Work CRS:", WORK_CRS)
 import os
 print(os.getcwd())
 print(os.listdir("."))
-from google.colab import files
-uploaded = files.upload()
+try:  # Colab에서만 업로드 위젯 사용, 로컬에서는 현재 폴더(data/ 등)에서 파일 탐색
+    from google.colab import files
+    uploaded = files.upload()
+except ImportError:
+    print("Not in Colab: 입력 파일을 현재 작업 폴더 아래(data/raw/ 등)에 두세요.")
 
 # %% [3] 입력 파일 탐색 — PM2.5/NO2는 연도별 여러 파일을 모두 수집
 from pathlib import Path
@@ -338,6 +348,13 @@ def build_dataset(air_df, sites_bus, sites_traffic, weather, pollutant, conc_col
     df = df[["date", "air_site_id", "air_site_name", "county",
              "Site Latitude", "Site Longitude", "y_conc", "y_aqi"]].copy()
 
+    # 같은 site·같은 날에 POC(측정기)가 여러 개면 (station x day) 행이 중복된다.
+    # 중복을 두면 아래 y_lag1이 '같은 날 다른 POC 값'이 되어 타깃 누수가 생기므로
+    # site·date 단위로 하나로 집계한다 (농도는 평균, AQI는 최대).
+    df = (df.groupby(["date", "air_site_id", "air_site_name", "county",
+                      "Site Latitude", "Site Longitude"], as_index=False, dropna=False)
+            .agg(y_conc=("y_conc", "mean"), y_aqi=("y_aqi", "max")))
+
     # temporal merges (exact date keys)
     df = df.merge(sites_traffic, on=["air_site_id", "date"], how="left")
     df = df.merge(sites_bus,     on="air_site_id",          how="left")
@@ -354,7 +371,10 @@ def build_dataset(air_df, sites_bus, sites_traffic, weather, pollutant, conc_col
 
     # lagged pollutant (autocorrelation is a strong, legitimate predictor)
     df = df.sort_values(["air_site_id", "date"])
-    df["y_lag1"] = df.groupby("air_site_id")["y_conc"].shift(1)
+    # 직전 행이 정확히 하루 전일 때만 lag로 사용 (결측일 건너뛴 값은 '전일'이 아님)
+    prev_date = df.groupby("air_site_id")["date"].shift(1)
+    lag = df.groupby("air_site_id")["y_conc"].shift(1)
+    df["y_lag1"] = lag.where((df["date"] - prev_date).dt.days == 1)
     df["pollutant"] = pollutant
     return df.reset_index(drop=True)
 
@@ -492,6 +512,12 @@ FEATS_B_BASE = [f for f in ALL_FEATS if f not in TRAFFIC_FEATS and f != "y_lag1"
 pm25_B_base, _, _ = run(pm25_tb, "PM2.5 (B, base)", feat_list=FEATS_B_BASE)
 no2_B_base,  _, _ = run(no2_tb,  "NO2 (B, base)",  feat_list=FEATS_B_BASE)
 
+# 교통 변수의 '순수' 기여 = (B, all) - (B, lag 포함·교통 제외).
+# (B, all)과 (B, base)는 교통과 lag가 동시에 달라서 둘의 차이를 교통 효과로 읽으면 안 된다.
+print("="*70, "\n[트랙 B] 단기 모델 — lag 포함·교통 제외 (교통 순기여 비교용)")
+pm25_B_lag, _, _ = run(pm25_tb, "PM2.5 (B, lag no traffic)", feat_list=FEATS_NO_TRAFFIC)
+no2_B_lag,  _, _ = run(no2_tb,  "NO2 (B, lag no traffic)",  feat_list=FEATS_NO_TRAFFIC)
+
 # %% [13e] 두 트랙 결과를 하나의 비교표로 정리하고 저장
 def tag(res, pollutant, track, variant):
     r = res.copy()
@@ -502,10 +528,12 @@ summary = pd.concat([
     tag(pm25_A,       "PM2.5", "A_long_2023_2026",  "with_lag_no_traffic"),
     tag(pm25_A_nolag, "PM2.5", "A_long_2023_2026",  "no_lag_no_traffic"),
     tag(pm25_B,       "PM2.5", "B_short_2025_2026", "all_features"),
+    tag(pm25_B_lag,   "PM2.5", "B_short_2025_2026", "with_lag_no_traffic"),
     tag(pm25_B_base,  "PM2.5", "B_short_2025_2026", "no_traffic_no_lag"),
     tag(no2_A,        "NO2",   "A_long_2023_2026",  "with_lag_no_traffic"),
     tag(no2_A_nolag,  "NO2",   "A_long_2023_2026",  "no_lag_no_traffic"),
     tag(no2_B,        "NO2",   "B_short_2025_2026", "all_features"),
+    tag(no2_B_lag,    "NO2",   "B_short_2025_2026", "with_lag_no_traffic"),
     tag(no2_B_base,   "NO2",   "B_short_2025_2026", "no_traffic_no_lag"),
 ], ignore_index=True)
 

@@ -1,7 +1,9 @@
-pandas
-numpy
-scikit-learn
-xgboost
-shap
-geopandas
-matplotlib
+# 하한 버전은 코드가 쓰는 API 기준 추정치 (원 실행 환경 버전은 미확인)
+pandas>=2.0
+numpy>=1.24
+scikit-learn>=1.2
+xgboost>=1.7
+shap>=0.42
+geopandas>=0.14
+pyogrio>=0.7
+matplotlib>=3.7
